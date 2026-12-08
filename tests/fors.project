@@ -1,0 +1,6 @@
+Project(
+  name: "validation_tests",
+  dependencies: [
+    "validation": Dependency(path: ".."),
+  ],
+)

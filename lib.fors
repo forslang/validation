@@ -1,0 +1,261 @@
+# validation: rules for a struct's fields, written as one fluent chain, each
+# field named once and checked while compiling:
+#
+#     use pkg.validation
+#     use pkg.validation.{field, not_blank, chars, at_least, done}
+#
+#     fn rules(): validation.Rules[NewUser] {
+#       validation.of(NewUser)
+#         >> field("name") >> not_blank >> chars(1..=50)
+#         >> field("age") >> at_least(13) >> validation.message("must be 13 or older")
+#         >> done
+#     }
+#
+#     user >> validation.check(rules()) -> problems
+#
+# `field` names a field of the struct: a name it doesn't have, or a rule
+# for another type (`chars` on an `int`), is a compile error at that line.
+# The rules after it are for that field, until the next `field`. A field
+# that is optional (`string?`) is only checked when it holds a value.
+#
+# `check` gives every problem, not only the first, each with the path to
+# the field (`name`, `address.zip`, `items[2].name`) and a message. A rule's
+# message can be replaced with `message` right after it.
+#
+# A struct inside another, or a list of them, is checked with its own
+# rules through `nested` and `each`, given the rules function itself, so a
+# type may hold itself (`children: [Node]` checked with `node_rules`).
+#
+# Each built-in rule also says what it checks as data (`constraints`), for
+# tools that describe the rules, such as an OpenAPI document.
+
+use std.reflect
+use std.strings
+
+# A problem a value has: where (a path of fields) and what.
+pub struct Invalid { path: string, message: string }
+
+# What a built-in rule checks, for tools that describe the rules. Bounds
+# are inclusive; a number's is written as text (`"13"`, `"0.5"`).
+pub enum Constraint {
+  NotBlank
+  Chars(min: int?, max: int?)
+  Items(min: int?, max: int?)
+  AtLeast(value: string)
+  AtMost(value: string)
+  Email
+  OneOf(values: [string])
+}
+
+# One check of a value of type T: what it finds wrong, given the path in
+# front of its field's (`""` at the top). `path` and `constraint` describe
+# it.
+pub struct Check[T] {
+  run: fn(T, string): [Invalid]
+  path: string = ""
+  constraint: Constraint? = none
+}
+
+# A struct's rules, made with `of` … `done`.
+pub struct Rules[T] { checks: [Check[T]] }
+
+# The rules so far, and the field the next ones are for (U is its type).
+pub struct On[T, U] {
+  checks: [Check[T]]
+  name: string
+  get: fn(T): U?
+}
+
+# A type whose rules `valid` finds by itself.
+pub trait Validate {
+  fn rules(): Rules[Self]
+}
+
+# Starts the rules for a struct: `validation.of(NewUser)`.
+pub fn of(comptime t: type): On[t, none] {
+  On(checks: [], name: "", get: fn(_v: t): none? { none })
+}
+
+# The rules after this are for the field of that name, whose type is the
+# field's: `chars` fits text, `at_least` anything ordered, `items` and
+# `each` lists.
+pub fn field[T, X](on: On[T, X], comptime name: string): On[T, _] {
+  reflect.fields(T) >> for f {
+    if f.name == name { return On(checks: on.checks, name: name, get: fn(v: T) { v >> reflect.get(f) }) }
+  }
+  reflect.compile_error("{reflect.name(T)} has no field '{name}'")
+}
+
+# The rules, finished.
+pub fn done[T, U](on: On[T, U]): Rules[T] { Rules(checks: on.checks) }
+
+# Every problem the value has, in the order the rules were written.
+pub fn check[T](value: T, rules: Rules[T]): [Invalid] { value >> run_all(rules, "") }
+
+# The value if it has no problems, else all of them.
+pub fn validate[T](value: T, rules: Rules[T]): Result[T, [Invalid]] {
+  value >> check(rules) -> problems
+  if problems == [] { Ok(value) } else { Err(problems) }
+}
+
+# The value checked with its type's own rules (its Validate impl).
+pub fn valid[T: Validate](value: T): Result[T, [Invalid]] { value >> validate(rules()) }
+
+# What the rules check, field by field, for tools that describe them.
+pub fn constraints[T](rules: Rules[T]): [(string, Constraint)] {
+  rules.checks >> for c { if c.constraint -> constraint { (c.path, constraint) } }
+}
+
+fn run_all[T](value: T, rules: Rules[T], prefix: string): [Invalid] {
+  rules.checks >> for c { c.run(value, prefix) } >> std.lists.flatten
+}
+
+# A rule of your own for the field: `ok` says whether its value is fine.
+pub fn test[T, U](on: On[T, U], ok: fn(U): bool, message: string): On[T, U] {
+  on >> rule_for(ok, fn(_value) { message }, none)
+}
+
+fn rule_for[T, U](on: On[T, U], ok: fn(U): bool, message: fn(U): string, constraint: Constraint?): On[T, U] {
+  on.name -> name
+  on.get -> get
+  Check(
+    run: fn(v: T, prefix: string): [Invalid] {
+      if v >> get -> value {
+        if value >> ok { [] } else { [Invalid(path: prefix ++ name, message: value >> message)] }
+      } else {
+        []
+      }
+    },
+    path: name,
+    constraint: constraint,
+  ) -> made
+  on with(checks: on.checks >> push(made))
+}
+
+# Replaces the message of the rule right before it.
+pub fn message[T, U](on: On[T, U], text: string): On[T, U] {
+  if on.checks >> last -> before {
+    before.run -> run
+    before with(run: fn(v: T, prefix: string): [Invalid] { run(v, prefix) >> for i { i with(message: text) } }) -> replaced
+    on with(checks: on.checks >> std.lists.take((on.checks >> length) - 1) >> push(replaced))
+  } else {
+    on
+  }
+}
+
+# A rule over the whole value, for one field checked against another:
+# `rule("end", fn(e) { e.end > e.start }, "must come after start")`.
+pub fn rule[T, U](on: On[T, U], path: string, ok: fn(T): bool, message: string): On[T, U] {
+  Check(run: fn(v: T, prefix: string): [Invalid] {
+    if v >> ok { [] } else { [Invalid(path: prefix ++ path, message: message)] }
+  }) -> made
+  on with(checks: on.checks >> push(made))
+}
+
+# Text that isn't empty or only spaces.
+pub fn not_blank[T](on: On[T, string]): On[T, string] {
+  on >> rule_for(fn(s) { s >> strings.trim != "" }, fn(_s) { "is blank" }, NotBlank)
+}
+
+# Text whose length in characters is within the range (`1..=50`, `3..`).
+pub fn chars[T](on: On[T, string], within: range): On[T, string] {
+  on >> rule_for(fn(s) { within >> has(s >> length) }, fn(s) { "has {s >> length} characters, {within >> said}" },
+    Chars(min: within >> low, max: within >> high))
+}
+
+# A list whose number of items is within the range.
+pub fn items[T, U](on: On[T, [U]], within: range): On[T, [U]] {
+  on >> rule_for(fn(xs) { within >> has(xs >> length) }, fn(xs) { "has {xs >> length} items, {within >> said}" },
+    Items(min: within >> low, max: within >> high))
+}
+
+# A value no smaller than `low`: numbers, text, dates, anything ordered.
+pub fn at_least[T, U: Ordered](on: On[T, U], low: U): On[T, U] {
+  on >> rule_for(fn(v) { v >= low }, fn(v) { "is {v}, less than {low}" }, AtLeast(value: "{low}"))
+}
+
+# A value no larger than `high`.
+pub fn at_most[T, U: Ordered](on: On[T, U], high: U): On[T, U] {
+  on >> rule_for(fn(v) { v <= high }, fn(v) { "is {v}, more than {high}" }, AtMost(value: "{high}"))
+}
+
+# A whole number within the range.
+pub fn within[T](on: On[T, int], range: range): On[T, int] {
+  on
+    >> rule_for(fn(n) { range >> has(n) }, fn(n) { "is {n}, {range >> said}" }, none)
+    >> with_bounds(range)
+}
+
+fn with_bounds[T](on: On[T, int], range: range): On[T, int] {
+  on.name -> name
+  [
+    if range >> low -> l { Check(run: fn(_v: T, _p: string): [Invalid] { [] }, path: name, constraint: AtLeast(value: "{l}")) },
+    if range >> high -> h { Check(run: fn(_v: T, _p: string): [Invalid] { [] }, path: name, constraint: AtMost(value: "{h}")) },
+  ] >> for c { c } -> described
+  on with(checks: on.checks ++ described)
+}
+
+# An email address, checked simply: one `@`, something before it, and a
+# domain with a dot inside it, no spaces.
+pub fn email[T](on: On[T, string]): On[T, string] {
+  on >> rule_for(fn(s) { s >> is_email }, fn(_s) { "isn't an email address" }, Email)
+}
+
+fn is_email(text: string): bool {
+  text >> strings.split("@") -> parts
+  if parts >> length != 2 || text >> strings.contains(" ") { return false }
+  parts >> std.lists.first ?? "" -> local
+  parts >> last ?? "" -> domain
+  local != "" && domain >> strings.contains(".") && !(domain >> strings.starts_with(".")) &&
+    !(domain >> strings.ends_with("."))
+}
+
+# A value that is one of these.
+pub fn one_of[T, U](on: On[T, U], options: [U]): On[T, U] {
+  on >> rule_for(fn(v) { options >> has(v) }, fn(v) { "is {v}, not one of {options}" },
+    OneOf(values: options >> for o { "{o}" }))
+}
+
+# A struct in the field, checked with its own rules: the rules function
+# itself, so a type may hold itself.
+pub fn nested[T, U](on: On[T, U], rules: fn(): Rules[U]): On[T, U] {
+  on.name -> name
+  on.get -> get
+  Check(run: fn(v: T, prefix: string): [Invalid] {
+    if v >> get -> inner { inner >> run_all(rules(), "{prefix}{name}.") } else { [] }
+  }) -> made
+  on with(checks: on.checks >> push(made))
+}
+
+# Each struct in a list field, checked with its own rules, its path
+# holding its place: `items[2].name`.
+pub fn each[T, U](on: On[T, [U]], rules: fn(): Rules[U]): On[T, [U]] {
+  on.name -> name
+  on.get -> get
+  Check(run: fn(v: T, prefix: string): [Invalid] {
+    if v >> get -> all {
+      rules() -> made
+      all >> std.lists.enumerate >> for (i, item) { item >> run_all(made, "{prefix}{name}[{i}].") } >> std.lists.flatten
+    } else {
+      []
+    }
+  }) -> made
+  on with(checks: on.checks >> push(made))
+}
+
+# A range's smallest and largest number, none when it has no bound there.
+fn low(range: range): int? { if range >> length > 0 { range >> get(0) } else { none } }
+
+fn high(range: range): int? {
+  # an endless range's end is the largest int
+  if range >> length > 0 && "{range}" >> strings.ends_with("..") == false { range >> last } else { none }
+}
+
+# "not 1..51" read as people write it.
+fn said(range: range): string {
+  if range >> high -> h {
+    if range >> low -> l { "not from {l} to {h}" } else { "not at most {h}" }
+  } else {
+    if range >> low -> l { "fewer than {l}" } else { "out of range" }
+  }
+}

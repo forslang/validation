@@ -1,0 +1,141 @@
+# Rules for a struct's fields, and what checking a value with them gives.
+
+use pkg.validation
+use pkg.validation.{at_least, at_most, chars, done, each, email, field, items, nested, not_blank, one_of, within}
+
+struct Address { street: string, zip: string }
+struct NewUser {
+  name: string
+  email: string
+  age: int
+  nickname: string? = none
+  role: string = "member"
+  address: Address? = none
+  tags: [string] = []
+}
+
+fn address_rules(): validation.Rules[Address] {
+  validation.of(Address)
+    >> field("street") >> not_blank
+    >> field("zip") >> chars(5..=5) >> validation.message("must be five digits")
+    >> done
+}
+
+fn user_rules(): validation.Rules[NewUser] {
+  validation.of(NewUser)
+    >> field("name") >> not_blank >> chars(1..=10)
+    >> field("email") >> email
+    >> field("age") >> at_least(13) >> at_most(120)
+    >> field("nickname") >> chars(2..)
+    >> field("role") >> one_of(["member", "admin"])
+    >> field("address") >> nested(address_rules)
+    >> field("tags") >> items(0..=2)
+    >> done
+}
+
+fn good(): NewUser { NewUser(name: "Ada", email: "ada@example.com", age: 36) }
+
+fn shown(problems: [validation.Invalid]): [string] { problems >> for p { "{p.path}: {p.message}" } }
+
+test "a value without problems has none" {
+  good() >> validation.check(user_rules()) >> assert_eq([])
+  good() >> validation.validate(user_rules()) >> assert_eq(Ok(good()))
+}
+
+test "every problem is found, in the order the rules are written" {
+  good() with(name: "  ", email: "ada", age: 7, role: "boss") >> validation.check(user_rules()) >> shown >> assert_eq([
+    "name: is blank",
+    "email: isn't an email address",
+    "age: is 7, less than 13",
+    "role: is boss, not one of [\"member\", \"admin\"]",
+  ])
+}
+
+test "ranges, with and without an end" {
+  good() with(name: "Adalovelace", nickname: "A", tags: ["a", "b", "c"]) >> validation.check(user_rules()) >> shown
+    >> assert_eq([
+      "name: has 11 characters, not from 1 to 10",
+      "nickname: has 1 characters, fewer than 2",
+      "tags: has 3 items, not from 0 to 2",
+    ])
+}
+
+test "an optional field is checked only when it holds a value" {
+  good() with(nickname: none, address: none) >> validation.check(user_rules()) >> assert_eq([])
+}
+
+test "a nested struct's problems have its field in their path, and a message can be replaced" {
+  good() with(address: Address(street: "", zip: "123")) >> validation.check(user_rules()) >> shown
+    >> assert_eq(["address.street: is blank", "address.zip: must be five digits"])
+}
+
+test "validate gives every problem as its error" {
+  good() with(age: 200) >> validation.validate(user_rules()) >> match {
+    Ok(_) { assert(false) }
+    Err(problems) { problems >> shown >> assert_eq(["age: is 200, more than 120"]) }
+  }
+}
+
+# A type holding itself, its rules passed as the function itself.
+struct Node { value: int, children: [Node] = [] }
+
+fn node_rules(): validation.Rules[Node] {
+  validation.of(Node)
+    >> field("value") >> within(0..=9)
+    >> field("children") >> items(0..=2) >> each(node_rules)
+    >> done
+}
+
+test "a type holding itself is checked all the way down" {
+  Node(value: 1, children: [Node(value: 2), Node(value: 3, children: [Node(value: 12)])]) -> tree
+  tree >> validation.check(node_rules()) >> shown >> assert_eq(["children[1].children[0].value: is 12, not from 0 to 9"])
+}
+
+struct Period { start: int, end: int }
+
+test "a rule over the whole value checks one field against another" {
+  validation.of(Period) >> validation.rule("end", fn(p) { p.end > p.start }, "must come after start") >> done -> rules
+  Period(start: 3, end: 1) >> validation.check(rules) >> shown >> assert_eq(["end: must come after start"])
+  Period(start: 1, end: 3) >> validation.check(rules) >> assert_eq([])
+}
+
+test "a test of your own" {
+  validation.of(Period) >> field("start") >> validation.test(fn(n) { n % 2 == 0 }, "must be even") >> done -> rules
+  Period(start: 3, end: 4) >> validation.check(rules) >> shown >> assert_eq(["start: must be even"])
+}
+
+test "the rules describe what they check" {
+  user_rules() >> validation.constraints >> assert_eq([
+    ("name", validation.NotBlank),
+    ("name", validation.Chars(min: 1, max: 10)),
+    ("email", validation.Email),
+    ("age", validation.AtLeast(value: "13")),
+    ("age", validation.AtMost(value: "120")),
+    ("nickname", validation.Chars(min: 2, max: none)),
+    ("role", validation.OneOf(values: ["member", "admin"])),
+    ("tags", validation.Items(min: 0, max: 2)),
+  ])
+  node_rules() >> validation.constraints >> assert_eq([
+    ("value", validation.AtLeast(value: "0")),
+    ("value", validation.AtMost(value: "9")),
+    ("children", validation.Items(min: 0, max: 2)),
+  ])
+}
+
+struct Signup { user: NewUser, accepted: bool }
+
+impl validation.Validate for Signup {
+  fn rules(): validation.Rules[Signup] {
+    validation.of(Signup)
+      >> field("user") >> nested(user_rules)
+      >> field("accepted") >> one_of([true]) >> validation.message("must be accepted")
+      >> done
+  }
+}
+
+test "a type's own rules, through Validate" {
+  Signup(user: good() with(age: 3), accepted: false) >> validation.valid >> match {
+    Ok(_) { assert(false) }
+    Err(problems) { problems >> shown >> assert_eq(["user.age: is 3, less than 13", "accepted: must be accepted"]) }
+  }
+}
