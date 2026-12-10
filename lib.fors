@@ -30,6 +30,8 @@
 # tools that describe the rules, such as an OpenAPI document.
 
 use std.reflect
+use std.regex
+use std.results
 use std.strings
 
 # A problem a value has: where (a path of fields) and what.
@@ -44,6 +46,8 @@ pub enum Constraint {
   AtLeast(value: string)
   AtMost(value: string)
   Email
+  # The whole text matches the pattern, as std.regex reads it.
+  Pattern(pattern: string)
   OneOf(values: [string])
 }
 
@@ -208,6 +212,18 @@ fn is_email(text: string): bool {
   parts >> last ?? "" -> domain
   local != "" && domain >> strings.contains(".") && !(domain >> strings.starts_with(".")) &&
     !(domain >> strings.ends_with("."))
+}
+
+# Text the pattern matches as a whole (`r"[a-z0-9-]+"` for a slug), as
+# std.regex reads it. A pattern that isn't one stops the program when the
+# rules are made, saying why.
+pub fn matches[T](on: On[T, string], pattern: string): On[T, string] {
+  pattern
+    >> regex.compile
+    >> results.map_error(fn(e) { "{e.message} (at {e.position})" })
+    >> expect("{pattern} for '{on.name}' isn't a pattern") -> compiled
+  on >> rule_for(fn(s) { s >> regex.full_match(compiled) != none }, fn(_s) { "doesn't match {pattern}" },
+    Pattern(pattern: pattern))
 }
 
 # A value that is one of these.

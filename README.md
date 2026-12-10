@@ -42,6 +42,7 @@ doesn't fit the field's type, such as `field("age") >> chars(1..3)`.
 | `not_blank` | text | not empty or only spaces |
 | `chars(1..=50)` | text | its length in characters is in the range (`3..` has no top) |
 | `email` | text | looks like an address: one `@`, a domain with a dot, no spaces |
+| `matches(r"[a-z0-9-]+")` | text | the whole text matches the pattern, as `std.regex` reads it |
 | `at_least(x)`, `at_most(x)` | anything ordered | numbers, text, dates |
 | `within(0..=9)` | `int` | the number is in the range |
 | `one_of([…])` | anything | the value is one of these |
@@ -57,6 +58,10 @@ After `field`, the rules are for that field until the next `field`. A field that
 
 `>> validation.rule("end", fn(p) { p.end > p.start }, "must come after start")` checks the
 whole value, for one field against another; the path is the one you give.
+
+`matches` compiles its pattern when the rules are made, so a pattern that isn't one stops
+the program there, saying why and where in the pattern. Write patterns as raw strings
+(`r"…"`), so `{` and `\` mean what they mean to the regex.
 
 `nested` and `each` take the rules *function*, not its result, so a type can hold itself:
 
@@ -84,7 +89,7 @@ In your `fors.project`:
 ```fors fragment
 Project(
   name: "my_app",
-  dependencies: ["validation": Dependency(git: "https://github.com/forslang/validation", version: "0.1.0")],
+  dependencies: ["validation": Dependency(git: "https://github.com/forslang/validation", version: "0.1.1")],
 )
 ```
 

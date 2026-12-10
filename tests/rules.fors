@@ -1,7 +1,7 @@
 # Rules for a struct's fields, and what checking a value with them gives.
 
 use pkg.validation
-use pkg.validation.{at_least, at_most, chars, done, each, email, field, items, nested, not_blank, one_of, within}
+use pkg.validation.{at_least, at_most, chars, done, each, email, field, items, matches, nested, not_blank, one_of, within}
 
 struct Address { street: string, zip: string }
 struct NewUser {
@@ -12,6 +12,7 @@ struct NewUser {
   role: string = "member"
   address: Address? = none
   tags: [string] = []
+  handle: string = "ada"
 }
 
 fn address_rules(): validation.Rules[Address] {
@@ -30,6 +31,7 @@ fn user_rules(): validation.Rules[NewUser] {
     >> field("role") >> one_of(["member", "admin"])
     >> field("address") >> nested(address_rules)
     >> field("tags") >> items(0..=2)
+    >> field("handle") >> matches(r"[a-z][a-z0-9_]*")
     >> done
 }
 
@@ -114,6 +116,7 @@ test "the rules describe what they check" {
     ("nickname", validation.Chars(min: 2, max: none)),
     ("role", validation.OneOf(values: ["member", "admin"])),
     ("tags", validation.Items(min: 0, max: 2)),
+    ("handle", validation.Pattern(pattern: "[a-z][a-z0-9_]*")),
   ])
   node_rules() >> validation.constraints >> assert_eq([
     ("value", validation.AtLeast(value: "0")),
@@ -139,3 +142,10 @@ test "a type's own rules, through Validate" {
     Err(problems) { problems >> shown >> assert_eq(["user.age: is 3, less than 13", "accepted: must be accepted"]) }
   }
 }
+
+test "matches wants the whole text to match the pattern" {
+  good() with(handle: "ada_1") >> validation.check(user_rules()) >> assert_eq([])
+  good() with(handle: "Ada") >> validation.check(user_rules()) >> shown >> assert_eq(["handle: doesn't match [a-z][a-z0-9_]*"])
+  good() with(handle: "ada!") >> validation.check(user_rules()) >> shown >> assert_eq(["handle: doesn't match [a-z][a-z0-9_]*"])
+}
+
